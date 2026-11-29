@@ -18,6 +18,13 @@
   :focus-visible{outline:3px solid #ffd100;outline-offset:2px}
   #msg{min-height:1.4em;font-size:14px;font-weight:600;margin:0}
 </style>
+<template id="offline-pack-template">
+  <section class="offline-pack">
+    <p><strong>Offline copies</strong><br>Download all trip PDFs to keep them on your iPhone.</p>
+    <button type="button" data-offline-pack>Download all PDFs</button>
+    <p class="offline-pack-status" role="status" aria-live="polite"></p>
+  </section>
+</template>
 </head>
 <body>
 <form id="lock" hidden>
@@ -43,9 +50,14 @@
     return crypto.subtle.deriveBits({name:"PBKDF2", salt:b64(SALT), iterations:ITER, hash:"SHA-256"}, base, 256);
   }
   async function decryptFile(path){
-    var res = await fetch(path, {cache:"no-store"});
-    if (!res.ok) throw new Error("missing");
-    var buf = new Uint8Array(await res.arrayBuffer());
+    var buf;
+    try {
+      var res = await fetch(path, {cache:"no-store"});
+      if (!res.ok) throw new Error("Missing encrypted file");
+      buf = new Uint8Array(await res.arrayBuffer());
+    } catch (error) {
+      throw new Error("trip-download-failed");
+    }
     return crypto.subtle.decrypt({name:"AES-GCM", iv:buf.slice(0,12)}, key, buf.slice(12));
   }
   async function openSite(){
@@ -54,16 +66,20 @@
     document.getElementById("lock-style").remove();
     document.title = doc.title;
     Array.from(doc.head.querySelectorAll("link,style")).forEach(function(n){ document.head.appendChild(document.importNode(n, true)); });
-    var offlineStyle = document.createElement("style");
-    offlineStyle.textContent = ".offline-pack{box-sizing:border-box;margin:0 auto;padding:14px 18px;max-width:1100px;background:#f3f6fb;color:#15244d;font:15px/1.4 -apple-system,BlinkMacSystemFont,Arial,sans-serif;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}.offline-pack button{font:inherit;font-weight:700;text-transform:none;padding:10px 14px;background:#15244d;color:#fff;border-radius:4px}.offline-pack p{margin:0}.offline-pack-status{flex-basis:100%;font-size:14px}";
-    document.head.appendChild(offlineStyle);
     var scripts = Array.from(doc.body.querySelectorAll("script")).map(function(sc){ sc.remove(); return sc.textContent; });
     document.body.innerHTML = doc.body.innerHTML;
-    var pack = document.createElement("section");
-    pack.className = "offline-pack";
-    pack.innerHTML = "<p><strong>Offline copies</strong><br>Download all trip PDFs to keep them on your iPhone.</p><button type="button" data-offline-pack>Download all PDFs</button><p class="offline-pack-status" role="status" aria-live="polite"></p>";
-    document.body.insertBefore(pack, document.body.firstChild);
     scripts.forEach(function(code){ var sc = document.createElement("script"); sc.textContent = code; document.body.appendChild(sc); });
+  }
+  function showOfflinePack(){
+    try {
+      var template = document.getElementById("offline-pack-template");
+      document.body.prepend(template.content.cloneNode(true));
+      var offlineStyle = document.createElement("style");
+      offlineStyle.textContent = ".offline-pack{box-sizing:border-box;margin:0 auto;padding:14px 18px;max-width:1100px;background:#f3f6fb;color:#15244d;font:15px/1.4 -apple-system,BlinkMacSystemFont,Arial,sans-serif;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}.offline-pack button{font:inherit;font-weight:700;text-transform:none;padding:10px 14px;background:#15244d;color:#fff;border-radius:4px}.offline-pack p{margin:0}.offline-pack-status{flex-basis:100%;font-size:14px}";
+      document.head.appendChild(offlineStyle);
+    } catch (error) {
+      console.error("Could not show the offline PDF toolbar", error);
+    }
   }
   function makeZip(files){
     var enc = new TextEncoder(), parts = [], central = [], offset = 0;
@@ -77,8 +93,22 @@
       var name=enc.encode(file.name), data=file.bytes, crc=crc32(data);
       var local=join([new Uint8Array(u32(0x04034b50)),new Uint8Array(u16(20)),new Uint8Array(u16(0x800)),new Uint8Array(u16(0)),new Uint8Array(u16(dosTime)),new Uint8Array(u16(dosDate)),new Uint8Array(u32(crc)),new Uint8Array(u32(data.length)),new Uint8Array(u32(data.length)),new Uint8Array(u16(name.length)),new Uint8Array(u16(0)),name,data]);
       parts.push(local);
-      var dir=join([new Uint8Array(u32(0x02014b50)),new Uint8Array(u16(20)),new Uint8Array(u16(20)),new Uint8Array(u16(0x800)),new Uint8Array(u16(0)),new Uint8Array(u16(dosTime)),new Uint8Array(u16(dosDate)),new Uint8Array(u32(crc)),new Uint8Array(u32(data.length)),new Uint8Array(u32(data.length)),new Uint8Array(u16(name.length)),new Uint8Array(u16(0)),new Uint8Array(u16(0)),new Uint8Array(u16(0)),new Uint8Array(u32(0)),new Uint8Array(u32(offset)),name]);
-      central.push(dir); offset+=local.length;
+      // A ZIP central directory file header is exactly 46 bytes before the name.
+      var directoryHeader = new Uint8Array(46);
+      var directoryFields = new DataView(directoryHeader.buffer);
+      directoryFields.setUint32(0, 0x02014b50, true);
+      directoryFields.setUint16(4, 20, true); // Version that created the archive.
+      directoryFields.setUint16(6, 20, true); // Version needed to extract it.
+      directoryFields.setUint16(8, 0x800, true); // UTF-8 names.
+      directoryFields.setUint16(12, dosTime, true);
+      directoryFields.setUint16(14, dosDate, true);
+      directoryFields.setUint32(16, crc, true);
+      directoryFields.setUint32(20, data.length, true); // Stored size.
+      directoryFields.setUint32(24, data.length, true); // Original size.
+      directoryFields.setUint16(28, name.length, true);
+      directoryFields.setUint32(42, offset, true);
+      central.push(directoryHeader, name);
+      offset += local.length;
     });
     var centralBytes=join(central), end=new Uint8Array([0x50,0x4b,0x05,0x06,0,0,0,0].concat(u16(files.length),u16(files.length),u32(centralBytes.length),u32(offset),u16(0)));
     return new Blob(parts.concat([centralBytes,end]),{type:"application/zip"});
@@ -132,13 +162,32 @@
       if (keep) { try { localStorage.setItem(STORE, toB64(raw)); } catch(err){} }
     } catch(err) {
       key = null; go.disabled = false; go.textContent = "Unlock";
-      msg.textContent = err && err.message === "missing" ? "The page could not be loaded. Check your connection and try again." : "That passphrase did not work. Check it and try again.";
+      if (err.message === "trip-download-failed") {
+        msg.textContent = "The page could not be loaded. Check your connection and try again.";
+      } else if (err.name === "OperationError") {
+        msg.textContent = "That passphrase did not work. Check it and try again.";
+      } else {
+        console.error("Could not open the trip page", err);
+        msg.textContent = "The trip page could not open. Reload the page and try again.";
+      }
+      return;
     }
+    showOfflinePack();
   });
   (async function start(){
     if (!(window.crypto && crypto.subtle)) { form.hidden = false; go.disabled = true; msg.textContent = "This browser cannot open the page. Open it over https in a current browser."; return; }
     var s = saved();
-    if (s){ try { key = await importKey(b64(s)); await openSite(); return; } catch(e){ key = null; forget(); } }
+    if (s) {
+      try {
+        key = await importKey(b64(s));
+        await openSite();
+        showOfflinePack();
+        return;
+      } catch (error) {
+        key = null;
+        if (error.message !== "trip-download-failed") forget();
+      }
+    }
     form.hidden = false; document.getElementById("pw").focus();
   })();
 })();
