@@ -54,11 +54,61 @@
     document.getElementById("lock-style").remove();
     document.title = doc.title;
     Array.from(doc.head.querySelectorAll("link,style")).forEach(function(n){ document.head.appendChild(document.importNode(n, true)); });
+    var offlineStyle = document.createElement("style");
+    offlineStyle.textContent = ".offline-pack{box-sizing:border-box;margin:0 auto;padding:14px 18px;max-width:1100px;background:#f3f6fb;color:#15244d;font:15px/1.4 -apple-system,BlinkMacSystemFont,Arial,sans-serif;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}.offline-pack button{font:inherit;font-weight:700;text-transform:none;padding:10px 14px;background:#15244d;color:#fff;border-radius:4px}.offline-pack p{margin:0}.offline-pack-status{flex-basis:100%;font-size:14px}";
+    document.head.appendChild(offlineStyle);
     var scripts = Array.from(doc.body.querySelectorAll("script")).map(function(sc){ sc.remove(); return sc.textContent; });
     document.body.innerHTML = doc.body.innerHTML;
+    var pack = document.createElement("section");
+    pack.className = "offline-pack";
+    pack.innerHTML = "<p><strong>Offline copies</strong><br>Download all trip PDFs to keep them on your iPhone.</p><button type="button" data-offline-pack>Download all PDFs</button><p class="offline-pack-status" role="status" aria-live="polite"></p>";
+    document.body.insertBefore(pack, document.body.firstChild);
     scripts.forEach(function(code){ var sc = document.createElement("script"); sc.textContent = code; document.body.appendChild(sc); });
   }
+  function makeZip(files){
+    var enc = new TextEncoder(), parts = [], central = [], offset = 0;
+    var table = makeZip.crcTable || (makeZip.crcTable = (function(){ var t=[]; for(var n=0;n<256;n++){ var c=n; for(var k=0;k<8;k++) c=(c&1)?(0xedb88320^(c>>>1)):(c>>>1); t[n]=c>>>0; } return t; })());
+    function crc32(bytes){ var c=0xffffffff; for(var i=0;i<bytes.length;i++) c=table[(c^bytes[i])&255]^(c>>>8); return (c^0xffffffff)>>>0; }
+    function u16(n){ return [n&255,(n>>>8)&255]; }
+    function u32(n){ return [n&255,(n>>>8)&255,(n>>>16)&255,(n>>>24)&255]; }
+    function join(chunks){ var size=chunks.reduce(function(sum,a){return sum+a.length;},0), out=new Uint8Array(size), at=0; chunks.forEach(function(a){out.set(a,at);at+=a.length;}); return out; }
+    var now=new Date(), dosTime=(now.getHours()<<11)|(now.getMinutes()<<5)|(now.getSeconds()>>1), dosDate=((now.getFullYear()-1980)<<9)|((now.getMonth()+1)<<5)|now.getDate();
+    files.forEach(function(file){
+      var name=enc.encode(file.name), data=file.bytes, crc=crc32(data);
+      var local=join([new Uint8Array(u32(0x04034b50)),new Uint8Array(u16(20)),new Uint8Array(u16(0x800)),new Uint8Array(u16(0)),new Uint8Array(u16(dosTime)),new Uint8Array(u16(dosDate)),new Uint8Array(u32(crc)),new Uint8Array(u32(data.length)),new Uint8Array(u32(data.length)),new Uint8Array(u16(name.length)),new Uint8Array(u16(0)),name,data]);
+      parts.push(local);
+      var dir=join([new Uint8Array(u32(0x02014b50)),new Uint8Array(u16(20)),new Uint8Array(u16(20)),new Uint8Array(u16(0x800)),new Uint8Array(u16(0)),new Uint8Array(u16(dosTime)),new Uint8Array(u16(dosDate)),new Uint8Array(u32(crc)),new Uint8Array(u32(data.length)),new Uint8Array(u32(data.length)),new Uint8Array(u16(name.length)),new Uint8Array(u16(0)),new Uint8Array(u16(0)),new Uint8Array(u16(0)),new Uint8Array(u32(0)),new Uint8Array(u32(offset)),name]);
+      central.push(dir); offset+=local.length;
+    });
+    var centralBytes=join(central), end=new Uint8Array([0x50,0x4b,0x05,0x06,0,0,0,0].concat(u16(files.length),u16(files.length),u32(centralBytes.length),u32(offset),u16(0)));
+    return new Blob(parts.concat([centralBytes,end]),{type:"application/zip"});
+  }
+  async function downloadOfflinePack(button){
+    var status=button.parentNode.querySelector(".offline-pack-status");
+    var entries=Array.from(document.querySelectorAll("[data-pdf]")), seen=new Set(), pdfs=[];
+    entries.forEach(function(b){ var id=b.dataset.pdf; if(id&&!seen.has(id)){seen.add(id);pdfs.push({id:id,label:(b.textContent||"").trim().replace(/\s+/g," ")});} });
+    if(!pdfs.length){status.textContent="No PDFs were found on this page.";return;}
+    button.disabled=true; status.textContent="Preparing 0 of "+pdfs.length+" PDFs…";
+    try{
+      var files=[], names=Object.create(null);
+      for(var i=0;i<pdfs.length;i++){
+        var buf=await decryptFile("pdf/"+pdfs[i].id+".enc");
+        var label=pdfs[i].label.replace(/[^a-z0-9 _.-]/gi,"").trim().replace(/\s+/g,"-").slice(0,90)||"Trip-document";
+        names[label]=(names[label]||0)+1;
+        if(names[label]>1) label+="-"+names[label];
+        files.push({name:label+".pdf",bytes:new Uint8Array(buf)});
+        status.textContent="Preparing "+(i+1)+" of "+pdfs.length+" PDFs…";
+      }
+      var blob=makeZip(files), url=URL.createObjectURL(blob), a=document.createElement("a");
+      a.href=url; a.download="Colombia-trip-PDFs.zip"; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){URL.revokeObjectURL(url);},60000);
+      status.textContent="ZIP ready. Save or extract it in Files to keep the PDFs available offline.";
+    }catch(e){status.textContent="Could not prepare the ZIP. Check your connection and try again.";}
+    button.disabled=false;
+  }
   document.addEventListener("click", function(e){
+    var packButton = e.target.closest && e.target.closest("[data-offline-pack]");
+    if(packButton){ downloadOfflinePack(packButton); return; }
     var b = e.target.closest && e.target.closest("[data-pdf]");
     if (b){
       // open the window during the click so the browser allows it, then point it at the decrypted file
