@@ -65,3 +65,9 @@
   for = "/files/slides/opc-psu-2026-5e201e/*"
   [headers.values]
     X-Robots-Tag = "noindex, nofollow"
+
+# ---- Private trip page: reachable by URL only, passphrase-locked, kept out of search engines ----
+[[headers]]
+  for = "/trips/colombia-8a6191/*"
+  [headers.values]
+    X-Robots-Tag = "noindex, nofollow"

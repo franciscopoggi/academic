@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Private page</title>
+<style id="lock-style">
+  :root{color-scheme:light dark}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#15244d;color:#fff;font-family:"Helvetica Neue",Arial,sans-serif}
+  form{width:min(340px,calc(100vw - 48px));display:flex;flex-direction:column;gap:14px}
+  h1{margin:0;font-size:34px;line-height:1;text-transform:uppercase;font-weight:800}
+  label{font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;display:inline-block;margin-bottom:6px}
+  input[type=password]{font:inherit;font-size:18px;padding:12px;border:3px solid #fff;background:#fff;color:#15244d;width:100%;box-sizing:border-box}
+  .row{display:flex;gap:8px;align-items:center;font-size:14px}
+  button{font:inherit;font-size:16px;font-weight:800;text-transform:uppercase;padding:13px;border:0;background:#ffd100;color:#15244d;cursor:pointer}
+  button:disabled{opacity:.6}
+  :focus-visible{outline:3px solid #ffd100;outline-offset:2px}
+  #msg{min-height:1.4em;font-size:14px;font-weight:600;margin:0}
+</style>
+</head>
+<body>
+<form id="lock" hidden>
+  <h1>Private page</h1>
+  <div><label for="pw">Passphrase</label><input type="password" id="pw" autocomplete="current-password" required></div>
+  <div class="row"><input type="checkbox" id="keep" checked><label for="keep" style="text-transform:none;letter-spacing:0;font-weight:400;font-size:14px">Remember on this device</label></div>
+  <button type="submit" id="go">Unlock</button>
+  <p id="msg" role="alert"></p>
+</form>
+<script>
+(function(){
+  "use strict";
+  var SALT = "OEvhUv8xK7RxhJsFySLwCA==", ITER = 600000, STORE = "trip-key-" + SALT.slice(0,8);
+  var key = null;
+  var b64 = function(s){ return Uint8Array.from(atob(s), function(c){ return c.charCodeAt(0); }); };
+  var toB64 = function(buf){ var s=""; new Uint8Array(buf).forEach(function(b){ s+=String.fromCharCode(b); }); return btoa(s); };
+  var form = document.getElementById("lock"), msg = document.getElementById("msg"), go = document.getElementById("go");
+  function saved(){ try { return localStorage.getItem(STORE); } catch(e){ return null; } }
+  function forget(){ try { localStorage.removeItem(STORE); } catch(e){} }
+  async function importKey(raw){ return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["decrypt"]); }
+  async function derive(pw){
+    var base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
+    return crypto.subtle.deriveBits({name:"PBKDF2", salt:b64(SALT), iterations:ITER, hash:"SHA-256"}, base, 256);
+  }
+  async function decryptFile(path){
+    var res = await fetch(path, {cache:"no-store"});
+    if (!res.ok) throw new Error("missing");
+    var buf = new Uint8Array(await res.arrayBuffer());
+    return crypto.subtle.decrypt({name:"AES-GCM", iv:buf.slice(0,12)}, key, buf.slice(12));
+  }
+  async function openSite(){
+    var html = new TextDecoder().decode(await decryptFile("site.enc"));   // throws on a wrong key
+    var doc = new DOMParser().parseFromString(html, "text/html");
+    document.getElementById("lock-style").remove();
+    document.title = doc.title;
+    Array.from(doc.head.querySelectorAll("link,style")).forEach(function(n){ document.head.appendChild(document.importNode(n, true)); });
+    var scripts = Array.from(doc.body.querySelectorAll("script")).map(function(sc){ sc.remove(); return sc.textContent; });
+    document.body.innerHTML = doc.body.innerHTML;
+    scripts.forEach(function(code){ var sc = document.createElement("script"); sc.textContent = code; document.body.appendChild(sc); });
+  }
+  document.addEventListener("click", function(e){
+    var b = e.target.closest && e.target.closest("[data-pdf]");
+    if (b){
+      // open the window during the click so the browser allows it, then point it at the decrypted file
+      var w = window.open("", "_blank");
+      if (w) w.document.write("<p style='font:16px sans-serif;padding:24px'>Opening…</p>");
+      decryptFile("pdf/" + b.dataset.pdf + ".enc").then(function(buf){
+        var url = URL.createObjectURL(new Blob([buf], {type:"application/pdf"}));
+        if (w) w.location.href = url; else location.href = url;
+      }).catch(function(){ if (w) w.close(); b.textContent = "Could not open this file"; });
+      return;
+    }
+    if (e.target.closest && e.target.closest("[data-lock]")){ forget(); location.reload(); }
+  });
+  form.addEventListener("submit", async function(e){
+    e.preventDefault(); msg.textContent = ""; go.disabled = true; go.textContent = "Unlocking…";
+    try {
+      var keep = document.getElementById("keep").checked;
+      var raw = await derive(document.getElementById("pw").value);
+      key = await importKey(raw);
+      await openSite();
+      if (keep) { try { localStorage.setItem(STORE, toB64(raw)); } catch(err){} }
+    } catch(err) {
+      key = null; go.disabled = false; go.textContent = "Unlock";
+      msg.textContent = err && err.message === "missing" ? "The page could not be loaded. Check your connection and try again." : "That passphrase did not work. Check it and try again.";
+    }
+  });
+  (async function start(){
+    if (!(window.crypto && crypto.subtle)) { form.hidden = false; go.disabled = true; msg.textContent = "This browser cannot open the page. Open it over https in a current browser."; return; }
+    var s = saved();
+    if (s){ try { key = await importKey(b64(s)); await openSite(); return; } catch(e){ key = null; forget(); } }
+    form.hidden = false; document.getElementById("pw").focus();
+  })();
+})();
+</script>
+</body>
+</html>
